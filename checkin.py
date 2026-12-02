@@ -8,7 +8,9 @@ import hashlib
 import json
 import os
 import sys
+from dataclasses import dataclass
 from datetime import datetime
+from urllib.parse import urlparse
 
 if hasattr(sys.stdout, 'reconfigure'):
 	sys.stdout.reconfigure(line_buffering=True)
@@ -19,6 +21,16 @@ import httpx
 from cloakbrowser import launch_async
 from dotenv import load_dotenv
 
+from utils.api import (
+	ApiFailure,
+	CheckinOutcome,
+	build_bearer_headers,
+	fetch_checkin_status,
+	is_checked_in_today,
+	resolve_auth,
+	submit_checkin,
+	today_awarded,
+)
 from utils.browser import (
 	BrowserLoginResult,
 	has_session_cookie,
@@ -41,6 +53,18 @@ from utils.proxy import get_playwright_proxy, get_proxy_server
 load_dotenv()
 
 BALANCE_HASH_FILE = 'balance_hash.txt'
+
+
+@dataclass(frozen=True)
+class AccountCheckinResult:
+	"""单账号一次运行的汇总结果（新旧链路统一返回）。"""
+
+	success: bool
+	before: dict | None = None
+	after: dict | None = None
+	quota_awarded: float = 0.0
+	already_checked: bool = False
+	note: str = ''
 
 
 def load_balance_hash():
@@ -108,7 +132,13 @@ async def get_waf_cookies_with_browser(
 		await prepare_browser_page(page)
 		print(f'[PROCESSING] {account_name}: Access login page to get initial cookies...')
 
-		await page.goto(login_url, wait_until='domcontentloaded')
+		# 站点改版后登录页路由可能变更或挂死，超时就退回站点根路径取 cookie
+		try:
+			await page.goto(login_url, wait_until='domcontentloaded', timeout=45_000)
+		except Exception as exc:
+			fallback_url = f'{urlparse(login_url).scheme}://{urlparse(login_url).netloc}/'
+			print(f'[WARN] {account_name}: 登录页加载失败（{str(exc)[:60]}），改用 {fallback_url} 取 WAF cookie')
+			await page.goto(fallback_url, wait_until='domcontentloaded', timeout=45_000)
 		await wait_for_waf_ready(page)
 
 		cookies = await page.context.cookies()
@@ -251,9 +281,13 @@ def get_user_info(client, headers, user_info_url: str):
 					'used_quota': used_quota,
 					'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
 				}
-		return {'success': False, 'error': f'Failed to get user info: HTTP {response.status_code}'}
+		return {
+			'success': False,
+			'status_code': response.status_code,
+			'error': f'Failed to get user info: HTTP {response.status_code}',
+		}
 	except Exception as e:
-		return {'success': False, 'error': f'Failed to get user info: {str(e)[:50]}...'}
+		return {'success': False, 'status_code': None, 'error': f'Failed to get user info: {str(e)[:50]}...'}
 
 
 async def prepare_cookies(account_name: str, provider_config, user_cookies: dict) -> dict | None:
@@ -317,40 +351,147 @@ def execute_check_in(client, account_name: str, provider_config, headers: dict):
 
 def format_check_in_notification(detail: dict) -> str:
 	"""格式化签到通知消息"""
-	lines = [
-		f'[CHECK-IN] {detail["name"]}',
-		'  ━━━━━━━━━━━━━━━━━━━━',
-		'  签到前',
-		f'     余额: ${detail["before_quota"]:.2f}  |  累计消耗: ${detail["before_used"]:.2f}',
-		'  签到后',
-		f'     余额: ${detail["after_quota"]:.2f}  |  累计消耗: ${detail["after_used"]:.2f}',
-	]
+	lines = [f'[CHECK-IN] {detail["name"]}', '  ━━━━━━━━━━━━━━━━━━━━']
+	if detail.get('already_checked'):
+		# 今天早就签过了，不必再列「签到前/后」两份相同的余额
+		lines.extend(
+			[
+				'  当前余额',
+				f'     余额: ${detail["after_quota"]:.2f}  |  累计消耗: ${detail["after_used"]:.2f}',
+			]
+		)
+	else:
+		lines.extend(
+			[
+				'  签到前',
+				f'     余额: ${detail["before_quota"]:.2f}  |  累计消耗: ${detail["before_used"]:.2f}',
+				'  签到后',
+				f'     余额: ${detail["after_quota"]:.2f}  |  累计消耗: ${detail["after_used"]:.2f}',
+			]
+		)
 
-	has_reward = detail['check_in_reward'] != 0
+	# 新版接口直接给出本次奖励额度，优先用它；老链路退回「签到前后余额差」
+	reward = float(detail.get('quota_awarded') or detail['check_in_reward'])
+	already_checked = bool(detail.get('already_checked'))
+	has_reward = reward != 0
 	has_usage = detail['usage_increase'] != 0
 
-	if has_reward or has_usage:
-		lines.append('  ━━━━━━━━━━━━━━━━━━━━')
+	lines.append('  ━━━━━━━━━━━━━━━━━━━━')
 
-		if not has_reward and has_usage:
-			lines.append('  今日已签到（期间有使用）')
-
-		if has_reward:
-			lines.append(f'  签到获得: +${detail["check_in_reward"]:.2f}')
-
-		if has_usage:
-			lines.append(f'  期间消耗: ${detail["usage_increase"]:.2f}')
-
-		if detail['balance_change'] != 0:
-			change_symbol = '+' if detail['balance_change'] > 0 else ''
-			lines.append(f'  余额变化: {change_symbol}${detail["balance_change"]:.2f}')
+	if already_checked:
+		lines.append(f'  今日已签到（获得 +${reward:.2f}）' if has_reward else '  今日已签到')
+	elif has_reward:
+		lines.append(f'  签到获得: +${reward:.2f}')
 	else:
-		lines.extend(['  ━━━━━━━━━━━━━━━━━━━━', '  今日已签到，无变化'])
+		lines.append('  签到未获得额度')
+
+	if has_usage:
+		lines.append(f'  期间消耗: ${detail["usage_increase"]:.2f}')
+
+	if detail['balance_change'] != 0:
+		change_symbol = '+' if detail['balance_change'] > 0 else ''
+		lines.append(f'  余额变化: {change_symbol}${detail["balance_change"]:.2f}')
 
 	return '\n'.join(lines)
 
 
-async def check_in_account(account: AccountConfig, account_index: int, app_config: AppConfig):
+def build_http_client(account_name: str, *, use_proxy: bool = False) -> httpx.Client:
+	"""创建签到用的 HTTP 客户端（沿用既有的 http2 / 代理约定）。"""
+	client_kwargs: dict = {'http2': True, 'timeout': 30.0}
+	proxy_url = get_proxy_server(use_proxy=use_proxy)
+	if proxy_url:
+		client_kwargs['proxy'] = proxy_url
+		if is_debug_enabled():
+			print(f'[INFO] {account_name}: HTTP client proxy enabled: {proxy_url}')
+		else:
+			print(f'[INFO] {account_name}: HTTP client proxy enabled')
+	elif use_proxy:
+		print(f'[WARN] {account_name}: Provider requires proxy but CHECKIN_PROXY_URL is not set')
+	return httpx.Client(**client_kwargs)
+
+
+async def check_in_via_api(account: AccountConfig, account_name: str, provider_config) -> AccountCheckinResult:
+	"""新版链路：浏览器取 WAF cookie → Bearer 鉴权 → 显式签到接口。"""
+	all_cookies: dict = {}
+	if provider_config.needs_waf_cookies():
+		login_url = f'{provider_config.domain}{provider_config.login_path}'
+		waf_cookies = await get_waf_cookies_with_browser(
+			account_name,
+			login_url,
+			provider_config.waf_cookie_names,
+			use_proxy=provider_config.use_proxy,
+		)
+		if not waf_cookies:
+			print(f'[FAILED] {account_name}: Unable to get WAF cookies')
+			return AccountCheckinResult(False, note='无法获取 WAF cookie')
+		all_cookies.update(waf_cookies)
+	else:
+		print(f'[INFO] {account_name}: Bypass WAF not required, calling API directly')
+
+	with build_http_client(account_name, use_proxy=provider_config.use_proxy) as client:
+		if all_cookies:
+			client.cookies.update(all_cookies)
+
+		auth = resolve_auth(client, account, provider_config)
+		if isinstance(auth, ApiFailure):
+			print(f'[FAILED] {account_name}: 鉴权失败 [{auth.code}] {auth.message}')
+			if auth.code in {'unauthorized', 'invalid_credentials'}:
+				print(
+					f'[HINT] {account_name}: 访问令牌可能已过期或被删除，'
+					'请到面板「账户安全 → 访问令牌」重新生成后更新 Secret'
+				)
+			return AccountCheckinResult(False, note=auth.message)
+		if auth.source == 'access_token':
+			print(f'[AUTH] {account_name}: 使用访问令牌（access_token）')
+		else:
+			print(f'[AUTH] {account_name}: 使用账号密码登录换取 token')
+
+		headers = build_bearer_headers(provider_config, auth.access_token, referer_path='/profile')
+		user_info_url = f'{provider_config.domain}{provider_config.user_info_path}'
+		before = get_user_info(client, headers, user_info_url)
+		if before and before.get('success'):
+			print(before['display'])
+		elif before:
+			print(before.get('error', 'Unknown error'))
+			if before.get('status_code') == 401:
+				print(
+					f'[HINT] {account_name}: 访问令牌无效或已过期，请到面板「账户安全 → 访问令牌」重新生成后更新 Secret'
+				)
+				return AccountCheckinResult(False, note='访问令牌无效或已过期')
+
+		status = fetch_checkin_status(client, provider_config, headers)
+		if status is None:
+			print(f'[WARN] {account_name}: 无法读取签到状态，直接尝试签到')
+			outcome = submit_checkin(client, provider_config, headers)
+		elif not status.get('enabled'):
+			outcome = CheckinOutcome('disabled', message='站点当前未开放签到')
+		elif is_checked_in_today(status):
+			outcome = CheckinOutcome('already_checked_in', message='今日已签到', quota_awarded=today_awarded(status))
+		else:
+			outcome = submit_checkin(client, provider_config, headers)
+
+		if outcome.status == 'checked_in':
+			print(f'[SUCCESS] {account_name}: 签到成功，获得 +${outcome.quota_awarded:.2f}')
+		elif outcome.status == 'already_checked_in':
+			reward = f'（今日已获 +${outcome.quota_awarded:.2f}）' if outcome.quota_awarded else ''
+			print(f'[SUCCESS] {account_name}: 今日已签到{reward}')
+		elif outcome.status == 'disabled':
+			print(f'[INFO] {account_name}: 站点当前未开放签到')
+		else:
+			print(f'[FAILED] {account_name}: 签到失败 - {outcome.message}')
+
+		after = get_user_info(client, headers, user_info_url)
+		return AccountCheckinResult(
+			success=outcome.success,
+			before=before,
+			after=after,
+			quota_awarded=outcome.quota_awarded,
+			already_checked=outcome.status == 'already_checked_in',
+			note=outcome.message,
+		)
+
+
+async def check_in_account(account: AccountConfig, account_index: int, app_config: AppConfig) -> AccountCheckinResult:
 	"""为单个账号执行签到操作"""
 	account_name = account.get_display_name(account_index)
 	print(f'\n[PROCESSING] Starting to process {account_name}')
@@ -358,22 +499,26 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 	provider_config = app_config.get_provider(account.provider)
 	if not provider_config:
 		print(f'[FAILED] {account_name}: Provider "{account.provider}" not found in configuration')
-		return False, None, None
+		return AccountCheckinResult(False, note='provider 不存在')
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
 
-	# 邮箱密码优先
+	if provider_config.uses_bearer_auth():
+		return await check_in_via_api(account, account_name, provider_config)
+
+	# 旧链路：session cookie 或浏览器表单登录（保留给尚未改版的 provider，如 agentrouter）
 	all_cookies = None
 	resolved_api_user: str | None = None
 	auth_method = None
 	if account.has_login_credentials():
 		print(f'[INFO] {account_name}: Attempting email/password login (priority)...')
-		assert account.email is not None and account.password is not None
+		login_identifier = account.get_login_identifier()
+		assert login_identifier is not None and account.password is not None
 		login_result = await login_with_credentials(
 			account_name,
 			provider_config,
 			account.provider,
-			account.email,
+			login_identifier,
 			account.password,
 		)
 		if login_result:
@@ -382,17 +527,17 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 			auth_method = 'email/password'
 		else:
 			print(f'[FAILED] {account_name}: Email/password login failed, will not use stale session cookies')
-			return False, None, None
+			return AccountCheckinResult(False, note='登录失败')
 	else:
 		user_cookies = parse_cookies(account.cookies)
 		if not user_cookies:
 			print(f'[FAILED] {account_name}: Invalid configuration format')
-			return False, None, None
+			return AccountCheckinResult(False, note='cookie 配置无效')
 		all_cookies = await prepare_cookies(account_name, provider_config, user_cookies)
 		auth_method = 'session cookies'
 
 	if not all_cookies:
-		return False, None, None
+		return AccountCheckinResult(False, note='未取得可用 cookie')
 
 	print(f'[AUTH] {account_name}: Using auth method -> {auth_method}')
 
@@ -414,21 +559,10 @@ def run_check_in_requests(
 	*,
 	api_user_override: str | None = None,
 	use_proxy: bool = False,
-) -> tuple[bool, dict | None, dict | None]:
-	"""执行 HTTP 签到请求（同步，避免在 async 上下文中使用阻塞 httpx）。"""
+) -> AccountCheckinResult:
+	"""执行旧版 HTTP 签到请求（同步，避免在 async 上下文中使用阻塞 httpx）。"""
 	try:
-		client_kwargs: dict = {'http2': True, 'timeout': 30.0}
-		proxy_url = get_proxy_server(use_proxy=use_proxy)
-		if proxy_url:
-			client_kwargs['proxy'] = proxy_url
-			if is_debug_enabled():
-				print(f'[INFO] {account_name}: HTTP client proxy enabled: {proxy_url}')
-			else:
-				print(f'[INFO] {account_name}: HTTP client proxy enabled')
-		elif use_proxy:
-			print(f'[WARN] {account_name}: Provider requires proxy but CHECKIN_PROXY_URL is not set')
-
-		with httpx.Client(**client_kwargs) as client:
+		with build_http_client(account_name, use_proxy=use_proxy) as client:
 			client.cookies.update(all_cookies)
 
 			headers = {
@@ -458,19 +592,19 @@ def run_check_in_requests(
 			if provider_config.needs_manual_check_in():
 				success = execute_check_in(client, account_name, provider_config, headers)
 				user_info_after = get_user_info(client, headers, user_info_url)
-				return success, user_info_before, user_info_after
+				return AccountCheckinResult(success, user_info_before, user_info_after)
 
 			user_info_after = get_user_info(client, headers, user_info_url)
 			if user_info_after and user_info_after.get('success'):
 				print(f'[INFO] {account_name}: Check-in completed automatically (triggered by user info request)')
-				return True, user_info_before, user_info_after
+				return AccountCheckinResult(True, user_info_before, user_info_after)
 			error = user_info_after.get('error', 'Unknown error') if user_info_after else 'Unknown error'
 			print(f'[FAILED] {account_name}: Auto check-in failed - {error}')
-			return False, user_info_before, user_info_after
+			return AccountCheckinResult(False, user_info_before, user_info_after, note=error)
 
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Error occurred during check-in process - {str(e)[:50]}...')
-		return False, None, None
+		return AccountCheckinResult(False, note=str(e)[:50])
 
 
 async def main():
@@ -516,7 +650,10 @@ async def main():
 	for i, account in enumerate(accounts):
 		account_key = f'account_{i + 1}'
 		try:
-			success, user_info_before, user_info_after = await check_in_account(account, i, app_config)
+			result = await check_in_account(account, i, app_config)
+			success = result.success
+			user_info_before = result.before
+			user_info_after = result.after
 			if success:
 				success_count += 1
 
@@ -533,30 +670,36 @@ async def main():
 				current_used = user_info_after['used_quota']
 				current_balances[account_key] = {'quota': current_quota, 'used': current_used}
 
+				after_quota = user_info_after['quota']
+				after_used = user_info_after['used_quota']
+				# 新版签到接口直接返回本次奖励；拿不到「签到前」快照时用当前值兜底
 				if user_info_before and user_info_before.get('success'):
 					before_quota = user_info_before['quota']
 					before_used = user_info_before['used_quota']
-					after_quota = user_info_after['quota']
-					after_used = user_info_after['used_quota']
+				else:
+					before_quota = after_quota
+					before_used = after_used
 
-					total_before = before_quota + before_used
-					total_after = after_quota + after_used
+				total_before = before_quota + before_used
+				total_after = after_quota + after_used
 
-					check_in_reward = total_after - total_before
-					usage_increase = after_used - before_used
-					balance_change = after_quota - before_quota
+				check_in_reward = total_after - total_before
+				usage_increase = after_used - before_used
+				balance_change = after_quota - before_quota
 
-					account_check_in_details[account_key] = {
-						'name': account.get_display_name(i),
-						'before_quota': before_quota,
-						'before_used': before_used,
-						'after_quota': after_quota,
-						'after_used': after_used,
-						'check_in_reward': check_in_reward,
-						'usage_increase': usage_increase,
-						'balance_change': balance_change,
-						'success': success,
-					}
+				account_check_in_details[account_key] = {
+					'name': account.get_display_name(i),
+					'before_quota': before_quota,
+					'before_used': before_used,
+					'after_quota': after_quota,
+					'after_used': after_used,
+					'check_in_reward': check_in_reward,
+					'usage_increase': usage_increase,
+					'balance_change': balance_change,
+					'success': success,
+					'quota_awarded': result.quota_awarded,
+					'already_checked': result.already_checked,
+				}
 
 			if should_notify_this_account:
 				account_name = account.get_display_name(i)
@@ -566,6 +709,8 @@ async def main():
 					account_result += f'\n{user_info_after["display"]}'
 				elif user_info_after:
 					account_result += f'\n{user_info_after.get("error", "Unknown error")}'
+				if result.note:
+					account_result += f'\n  原因: {result.note}'
 				notification_content.append(account_result)
 
 		except Exception as e:

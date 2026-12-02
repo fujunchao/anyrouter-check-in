@@ -28,25 +28,21 @@
 
 点击右上角的 "Fork" 按钮，将本仓库 fork 到你的账户。
 
-### 2. 获取账号信息
+### 2. 获取访问令牌
 
-对于每个需要签到的账号，你需要获取：(可借助 [在线 Secrets 配置生成器](https://millylee.github.io/anyrouter-check-in/))
+> **2026-12 改版**：anyrouter.top 的鉴权已从 session cookie 换成 `Authorization: Bearer <token>`，签到也从「查询顺带签」改成了显式接口（`POST /api/user/checkin`）。
+> 现在推荐使用面板生成的**访问令牌**，不再需要抓 cookies，也不再需要 `api_user`。
 
-1. **Cookies**: 用于身份验证
-2. **API User**: 用于请求头的 new-api-user 参数（自己配置其它平台时该值需要注意匹配）
+1. 打开浏览器，访问 https://anyrouter.top/ 并登录
+2. 进入「账户安全 → 访问令牌」，新建一个令牌
+3. 复制形如 `nap_xxxxxxxx` 的令牌（**只在创建时完整显示一次**）
+4. 把它填进下文的 `access_token` 字段
 
-#### 获取 Cookies：
+令牌默认有效期一年；过期或被删除后签到会返回 401，重新生成并更新 Secret 即可。
 
-1. 打开浏览器，访问 https://anyrouter.top/
-2. 登录你的账户
-3. 打开开发者工具 (F12)
-4. 切换到 "Application" 或 "存储" 选项卡
-5. 找到 "Cookies" 选项
-6. 复制所有 cookies
+**更省事的替代方案**：不建令牌，直接配 `username` + `password`——脚本会调用 `/api/user/login` 换取 15 分钟有效的 JWT 再签到。
 
-#### 获取 API User：
-
-按照下方图片教程操作获得。
+> 旧版「session cookies + api_user」的配置方式仅对尚未改版的平台（如 agentrouter）继续有效，见下方字段说明。
 
 ### 3. 设置 GitHub Environment Secret
 
@@ -66,8 +62,7 @@
 [
   {
     "name": "我的主账号",
-    "email": "account1@example.com",
-    "password": "account1_password"
+    "access_token": "nap_xxxxxxxxxxxxxxxx"
   },
   {
     "name": "备用账号",
@@ -80,9 +75,11 @@
 
 **字段说明**：
 
-- `email` + `password`：推荐的浏览器登录方式，登录成功后会自动获取 cookies 与用户标识
-- `cookies`：兼容旧版的 session cookies 登录方式
-- `api_user`：session cookies 登录时用于请求头的 new-api-user 参数；邮箱密码登录可省略
+- `access_token`：面板生成的访问令牌，**新版 anyrouter 的首选凭据**，不产生登录会话
+- `username` + `password`：没有令牌时的兜底，脚本调用登录接口换 token；每次运行会新建一条 30 天会话
+- `email` + `password`：等价于 `username`（老配置把用户名填在 email 里，无需修改）
+- `cookies`：旧版 session cookies，仅尚未改版的平台需要
+- `api_user`：旧版 session cookies 登录才需要（新版 JWT 自带用户 id）
 - `provider` (可选)：指定使用的服务商，默认为 `anyrouter`
 - `name` (可选)：自定义账号显示名称，用于通知和日志中标识账号
 
@@ -92,7 +89,9 @@
 - 如果未提供 `name` 字段，会使用 `Account 1`、`Account 2` 等默认名称
 - `anyrouter` 与 `agentrouter` 配置已内置，无需填写
 
-如果使用 session cookies 登录，接下来获取 cookies 与 api_user 的值。
+#### 旧版平台：session cookies（仅未改版的平台需要）
+
+下面是任何还在用 session cookie 鉴权的平台（如 agentrouter）的取值方式；新版 anyrouter 已经不需要了。
 
 通过 F12 工具，切到 Application 面板，拿到 session 的值，最好重新登录下，该值 1 个月有效期，但有可能提前失效，失效后报 401 错误，到时请再重新获取。
 
@@ -121,15 +120,18 @@
 
 ## 执行时间
 
-- 脚本每 6 小时执行一次（1. action 无法准确触发，基本延时 1~1.5h；2. 目前观测到 anyrouter 的签到是每 24h 而不是零点就可签到）
-- 你也可以随时手动触发签到
+- 脚本每天执行一次：cron 在 **北京时间 08:00** 触发，随后随机等待 0~30 分钟再签到，因此实际签到落在 **08:00–08:30** 之间
+- 想改随机范围：调整 workflow 里的 `CHECKIN_RANDOM_DELAY_MAX_SECONDS`（秒），比如 5400 就是 0~90 分钟
+- GitHub 的定时任务本身会有几分钟到一小时的调度延迟，叠加后可能晚于 08:30，属正常现象
+- 手动触发（`Run workflow`）不会等待随机延迟，立即执行
+- 签到本身是幂等的：一天内重复运行只会返回「今日已签到」，不会重复发奖
 
 ## 注意事项
 
-- 请确保每个账号的 cookies 和 API User 都是正确的
+- 请确保每个账号的 `access_token`（或账号密码）是正确的
 - 可以在 Actions 页面查看详细的运行日志
 - 支持部分账号失败，只要有账号成功签到，整个任务就不会失败
-- 报 401 错误，请重新获取 cookies，理论 1 个月失效，但有 Bug，详见 [#6](https://github.com/millylee/anyrouter-check-in/issues/6)
+- 报 401 / `AUTH_UNAUTHORIZED`，说明访问令牌过期或被删除，去面板重新生成一个并更新 Secret 即可（令牌默认一年有效）
 - 请求 200，但出现 Error 1040（08004）：Too many connections，官方数据库问题，目前已修复，但遇到几次了，详见 [#7](https://github.com/millylee/anyrouter-check-in/issues/7)
 
 ## 配置示例

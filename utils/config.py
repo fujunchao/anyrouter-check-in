@@ -23,6 +23,9 @@ class ProviderConfig:
 	waf_cookie_names: List[str] | None = None
 	use_proxy: bool = False
 	persist_profile: bool = False
+	# 新版 new-api（Bearer 鉴权）：配置 checkin_path 后走「取 token → 显式签到」链路
+	login_api_path: str | None = None
+	checkin_path: str | None = None
 
 	def __post_init__(self):
 		required_waf_cookies = set()
@@ -61,6 +64,8 @@ class ProviderConfig:
 			waf_cookie_names=data.get('waf_cookie_names', defaults.waf_cookie_names if defaults else None),
 			use_proxy=data.get('use_proxy', default_use_proxy),
 			persist_profile=data.get('persist_profile', default_persist_profile),
+			login_api_path=data.get('login_api_path', defaults.login_api_path if defaults else None),
+			checkin_path=data.get('checkin_path', defaults.checkin_path if defaults else None),
 		)
 
 	def needs_waf_cookies(self) -> bool:
@@ -68,8 +73,16 @@ class ProviderConfig:
 		return self.bypass_method == 'waf_cookies'
 
 	def needs_manual_check_in(self) -> bool:
-		"""判断是否需要手动调用签到接口"""
+		"""判断是否需要手动调用签到接口（旧版 new-api）"""
 		return self.sign_in_path is not None
+
+	def uses_bearer_auth(self) -> bool:
+		"""是否走新版 Bearer 鉴权链路（访问令牌 / 密码登录换 token + 显式签到接口）。"""
+		return bool(self.checkin_path)
+
+	def needs_password_login(self) -> bool:
+		"""Bearer 链路下，是否还支持用账号密码换 token（没有访问令牌时兜底）。"""
+		return bool(self.login_api_path)
 
 
 @dataclass
@@ -85,14 +98,19 @@ class AppConfig:
 			'anyrouter': ProviderConfig(
 				name='anyrouter',
 				domain='https://anyrouter.top',
+				# /sign-in 直连会挂死（SPA 路由），取 WAF cookie 用 /login 更稳
 				login_path='/login',
-				sign_in_path='/api/user/sign_in',
+				# 新版已移除 /api/user/sign_in（404），改走 checkin_path 的显式签到接口
+				sign_in_path=None,
+				login_api_path='/api/user/login',
+				checkin_path='/api/user/checkin',
 				user_info_path='/api/user/self',
 				api_user_key='new-api-user',
 				bypass_method='waf_cookies',
 				waf_cookie_names=['acw_tc', 'cdn_sec_tc', 'acw_sc__v2'],
 				use_proxy=False,
-				persist_profile=True,
+				# 不再依赖浏览器登录态：WAF cookie 每次现取即可
+				persist_profile=False,
 			),
 			'agentrouter': ProviderConfig(
 				name='agentrouter',
@@ -155,6 +173,10 @@ class AccountConfig:
 	name: str | None = None
 	email: str | None = None
 	password: str | None = None
+	# 新版：面板「账户安全」里生成的访问令牌（nap_…），优先级高于账号密码
+	access_token: str | None = None
+	# 新版：登录用的账号标识（旧配置把用户名填在 email 字段，两种都认）
+	username: str | None = None
 
 	@classmethod
 	def from_dict(cls, data: dict, index: int) -> 'AccountConfig':
@@ -169,11 +191,21 @@ class AccountConfig:
 			name=name if name else None,
 			email=data.get('email'),
 			password=data.get('password'),
+			access_token=(data.get('access_token') or '').strip() or None,
+			username=(data.get('username') or '').strip() or None,
 		)
 
+	def get_login_identifier(self) -> str | None:
+		"""登录用的账号标识：优先 username，其次 email（兼容把用户名填在 email 的旧配置）。"""
+		return self.username or self.email
+
 	def has_login_credentials(self) -> bool:
-		"""是否配置了邮箱密码登录"""
-		return bool(self.email and self.password)
+		"""是否配置了账号密码登录"""
+		return bool(self.get_login_identifier() and self.password)
+
+	def has_bearer_credentials(self) -> bool:
+		"""是否配置了访问令牌（新版 Bearer 链路首选凭据）。"""
+		return bool(self.access_token)
 
 	def get_display_name(self, index: int) -> str:
 		"""获取显示名称"""
@@ -205,19 +237,15 @@ def load_accounts_config() -> list[AccountConfig] | None:
 				print(f'ERROR: Account {i + 1} configuration format is incorrect')
 				return None
 
-			if 'api_user' not in account_dict:
-				has_login = account_dict.get('email') and account_dict.get('password')
-				if not has_login:
-					print(
-						f'ERROR: Account {i + 1} missing required field (api_user) - only email+password login can omit it'
-					)
-					return None
-
 			has_cookies = 'cookies' in account_dict and account_dict['cookies']
-			has_login = account_dict.get('email') and account_dict.get('password')
+			has_login = bool(
+				(account_dict.get('username') or account_dict.get('email')) and account_dict.get('password')
+			)
+			has_access_token = bool(account_dict.get('access_token'))
 
-			if not has_cookies and not has_login:
-				print(f'ERROR: Account {i + 1} must have either cookies or email+password')
+			# api_user 现在可选：新版 JWT 自带用户 id，旧版 session cookie 才需要
+			if not (has_cookies or has_login or has_access_token):
+				print(f'ERROR: Account {i + 1} must have access_token, username/email + password, or cookies')
 				return None
 
 			if 'name' in account_dict and not account_dict['name']:
