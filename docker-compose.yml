@@ -1,0 +1,22 @@
+services:
+  checkin:
+    build: .
+    image: anyrouter-checkin:latest
+    container_name: anyrouter-checkin
+    env_file:
+      - .env
+    environment:
+      TZ: Asia/Shanghai
+      CHECKIN_HEADLESS: "true"
+      CHECKIN_BROWSER_PROFILE_DIR: /data/browser_profiles
+    working_dir: /data
+    volumes:
+      - ./data:/data
+    shm_size: "1gb"
+    mem_limit: 1g
+    restart: "no"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
