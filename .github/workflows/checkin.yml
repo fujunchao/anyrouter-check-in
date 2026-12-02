@@ -1,7 +1,9 @@
 name: AnyRouter 自动签到
 on:
   schedule:
-    - cron: '0 */6 * * *'
+    # 每天 00:00 UTC = 北京时间 08:00 触发，随后在 0~30 分钟内随机等待再签到，
+    # 实际落到 08:00-08:30 之间（GitHub 自身还会有几分钟到一小时的调度延迟）
+    - cron: '0 0 * * *'
   workflow_dispatch:
     inputs:
       debug:
@@ -9,6 +11,10 @@ on:
         required: false
         default: false
         type: boolean
+
+concurrency:
+  group: anyrouter-checkin
+  cancel-in-progress: false
 
 jobs:
   checkin:
@@ -18,6 +24,8 @@ jobs:
       PYTHONIOENCODING: utf-8
       PYTHONUNBUFFERED: 1
       DEBUG_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.debug == 'true' && 'true' || 'false' }}
+      # 定时触发时的随机等待上限（秒），默认 30 分钟；手动触发不等待
+      CHECKIN_RANDOM_DELAY_MAX_SECONDS: 1800
     steps:
     - uses: actions/checkout@v6
 
@@ -72,13 +80,14 @@ jobs:
           balance-hash-${{ github.ref_name }}-
           balance-hash-
 
-    - name: 恢复浏览器 Profile 缓存
-      uses: actions/cache@v5
-      with:
-        path: .browser_profiles
-        key: browser-profiles-${{ runner.os }}-v1
-        restore-keys: |
-          browser-profiles-${{ runner.os }}-
+    - name: 随机延迟（仅定时触发）
+      if: github.event_name == 'schedule'
+      run: |
+        MAX="${CHECKIN_RANDOM_DELAY_MAX_SECONDS:-1800}"
+        DELAY=$((RANDOM % MAX))
+        echo "⏳ 随机等待 ${DELAY} 秒（约 $((DELAY / 60)) 分钟），上限 ${MAX} 秒"
+        echo "签到开始时间约: $(date -u -d "+${DELAY} seconds" '+%Y-%m-%d %H:%M:%S UTC')"
+        sleep "${DELAY}"
 
     - name: 配置代理
       env:
@@ -93,7 +102,7 @@ jobs:
         DEBUG_MODE: ${{ env.DEBUG_MODE }}
         CHECKIN_HEADLESS: false
         CHECKIN_HUMANIZE: true
-        CHECKIN_WAIT_TIMEOUT_MS: 120000
+        CHECKIN_WAIT_TIMEOUT_MS: 60000
         ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS }}
         PROVIDERS: ${{ secrets.PROVIDERS }}
         DINGDING_WEBHOOK: ${{ secrets.DINGDING_WEBHOOK }}
