@@ -1,13 +1,17 @@
 name: AnyRouter 自动签到
-# 维护提示：schedule 不触发时，在 UI 上重新启用往往无效；实测必须用 API 切一次
+# 触发方式（2026-12 起）：外部定时触发为主，Actions 自带的 schedule 只作兜底。
+#   主触发：本机服务器 crontab 每天北京时间 08:00 调 workflow_dispatch
+#           脚本 /usr/local/bin/anyrouter-dispatch.sh（dispatch 与 ensure 两种模式，日志 /var/log/anyrouter-dispatch.log）
+#   兜底：下面的 schedule（仅当外部触发失败时才补位）
+# 走外部触发的原因：GitHub 的 schedule 事件派发不可靠——2026-12-05~12-11 实测每次都迟到 7.4~14.8 小时，
+# 12-12 当天甚至完全没派发；改 cron 时间点、disable→enable 均无效（详见 README「执行时间」）。
+# 维护提示：若 schedule 彻底不触发，在 UI 上重新启用往往无效；实测必须用 API 切一次
 #   gh api --method PUT repos/<owner>/<repo>/actions/workflows/<id>/disable
 #   gh api --method PUT repos/<owner>/<repo>/actions/workflows/<id>/enable
-# 调度才会真正重注册（判据：workflow 的 updated_at 发生变化）。
+# 判据：workflow 的 updated_at 发生变化。
 on:
   schedule:
-    # 每天 00:07 UTC = 北京时间 08:07 触发，随后在 0~30 分钟内随机等待再签到，
-    # 实际落到 08:07-08:37 之间。刻意避开整点：GitHub 文档说明整点是调度最拥挤的时刻，
-    # 排队中的任务可能被直接丢弃（本项目 12-03、12-04 连续两天在 00:00 UTC 整点丢 run）。
+    # 兜底用：仍按 00:07 UTC（北京 08:07）登记一个 tick，实际派发时间不可控，可能迟到数小时。
     - cron: '7 0 * * *'
   workflow_dispatch:
     inputs:
@@ -29,8 +33,6 @@ jobs:
       PYTHONIOENCODING: utf-8
       PYTHONUNBUFFERED: 1
       DEBUG_MODE: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.debug == 'true' && 'true' || 'false' }}
-      # 定时触发时的随机等待上限（秒），默认 30 分钟；手动触发不等待
-      CHECKIN_RANDOM_DELAY_MAX_SECONDS: 1800
     steps:
     - uses: actions/checkout@v6
 
@@ -84,15 +86,6 @@ jobs:
         restore-keys: |
           balance-hash-${{ github.ref_name }}-
           balance-hash-
-
-    - name: 随机延迟（仅定时触发）
-      if: github.event_name == 'schedule'
-      run: |
-        MAX="${CHECKIN_RANDOM_DELAY_MAX_SECONDS:-1800}"
-        DELAY=$((RANDOM % MAX))
-        echo "⏳ 随机等待 ${DELAY} 秒（约 $((DELAY / 60)) 分钟），上限 ${MAX} 秒"
-        echo "签到开始时间约: $(date -u -d "+${DELAY} seconds" '+%Y-%m-%d %H:%M:%S UTC')"
-        sleep "${DELAY}"
 
     - name: 配置代理
       env:
